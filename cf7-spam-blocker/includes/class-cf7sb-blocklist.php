@@ -428,7 +428,7 @@ class CF7SB_Blocklist {
 	 *
 	 * @return array{logs: array, total: int, counts: array, error: string}
 	 */
-	public static function fetch_logs( $limit = 100 ) {
+	public static function fetch_logs( $limit = 100, $offset = 0 ) {
 		$empty = array( 'logs' => array(), 'total' => 0, 'counts' => array(), 'error' => '' );
 
 		$url = self::get_setting( 'url' );
@@ -439,7 +439,7 @@ class CF7SB_Blocklist {
 
 		$server_list = CF7SB_Server::local_list_name( $url );
 		if ( null !== $server_list ) {
-			return array_merge( $empty, CF7SB_Server::get_logs( $server_list, $limit ) );
+			return array_merge( $empty, CF7SB_Server::get_logs( $server_list, $limit, $offset ) );
 		}
 
 		if ( ! $key ) {
@@ -450,7 +450,7 @@ class CF7SB_Blocklist {
 			return array_merge( $empty, array( 'error' => 'ログ用URLを組み立てられませんでした。' ) );
 		}
 
-		$response = wp_remote_get( add_query_arg( 'limit', (int) $limit, $log_url ), array(
+		$response = wp_remote_get( add_query_arg( array( 'limit' => (int) $limit, 'offset' => (int) $offset ), $log_url ), array(
 			'timeout' => 10,
 			'headers' => array( 'X-CF7SB-Key' => $key ),
 		) );

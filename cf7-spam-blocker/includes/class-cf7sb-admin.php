@@ -19,6 +19,8 @@ class CF7SB_Admin {
 		add_action( 'admin_post_cf7sb_enable_server', array( __CLASS__, 'handle_enable_server' ) );
 		add_action( 'admin_post_cf7sb_disable_server', array( __CLASS__, 'handle_disable_server' ) );
 		add_action( 'admin_post_cf7sb_clear_logs', array( __CLASS__, 'handle_clear_logs' ) );
+		add_action( 'admin_post_cf7sb_save_sheet', array( __CLASS__, 'handle_save_sheet' ) );
+		add_action( 'admin_post_cf7sb_sheet_test', array( __CLASS__, 'handle_sheet_test' ) );
 		add_action( 'admin_post_cf7sb_remove_site', array( __CLASS__, 'handle_remove_site' ) );
 		add_action( 'admin_notices', array( __CLASS__, 'notices' ) );
 	}
@@ -182,6 +184,71 @@ class CF7SB_Admin {
 		self::redirect_back( 'logs_cleared', 'log' );
 	}
 
+	/**
+	 * Googleスプレッドシート連携（Apps Script のウェブアプリURL）を保存する。中央サーバーのみ。
+	 */
+	public static function handle_save_sheet() {
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_die( '権限がありません。' );
+		}
+		check_admin_referer( 'cf7sb_save_sheet' );
+
+		if ( ! CF7SB_Server::is_enabled() ) {
+			wp_die( 'スプレッドシート連携は中央サーバーでのみ設定できます。' );
+		}
+
+		$url = esc_url_raw( trim( (string) wp_unslash( isset( $_POST['cf7sb_sheet_url'] ) ? $_POST['cf7sb_sheet_url'] : '' ) ) );
+		if ( '' !== $url && 0 !== strpos( $url, 'https://script.google.com/' ) ) {
+			set_transient( 'cf7sb_last_error_' . get_current_user_id(), 'Apps Script のウェブアプリURL（https://script.google.com/macros/s/…/exec）を貼り付けてください。', MINUTE_IN_SECONDS );
+			self::redirect_back( 'sheet_invalid', 'log' );
+		}
+
+		CF7SB_Server::save_sheet_url( $url );
+		self::redirect_back( '' === $url ? 'sheet_removed' : 'sheet_saved', 'log' );
+	}
+
+	/**
+	 * スプレッドシート連携のテスト送信（1行追記して応答を確かめる）。中央サーバーのみ。
+	 */
+	public static function handle_sheet_test() {
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_die( '権限がありません。' );
+		}
+		check_admin_referer( 'cf7sb_sheet_test' );
+
+		if ( ! CF7SB_Server::is_enabled() ) {
+			wp_die( 'スプレッドシート連携は中央サーバーでのみ設定できます。' );
+		}
+		if ( '' === CF7SB_Server::get_sheet_url() ) {
+			set_transient( 'cf7sb_last_error_' . get_current_user_id(), 'ウェブアプリURLが未設定です。先にURLを保存してください。', MINUTE_IN_SECONDS );
+			self::redirect_back( 'sheet_test_failed', 'log' );
+		}
+
+		$response = CF7SB_Server::push_to_sheet( 'default', array(
+			'time'    => time(),
+			'site'    => get_bloginfo( 'name' ),
+			'form'    => '（テスト）',
+			'rule'    => '',
+			'matched' => 'テスト送信',
+			'field'   => '-',
+			'email'   => 'test@example.com',
+			'excerpt' => 'CF7 Spam Blocker からのテスト送信です。この行が追記されていれば連携は正常です。',
+			'ip'      => '',
+		), true );
+
+		if ( is_wp_error( $response ) ) {
+			set_transient( 'cf7sb_last_error_' . get_current_user_id(), $response->get_error_message(), MINUTE_IN_SECONDS );
+			self::redirect_back( 'sheet_test_failed', 'log' );
+		}
+		$code = wp_remote_retrieve_response_code( $response );
+		if ( 200 !== $code ) {
+			set_transient( 'cf7sb_last_error_' . get_current_user_id(), 'HTTP ' . $code . '（Apps Script のデプロイ設定「アクセスできるユーザー: 全員」を確認してください）', MINUTE_IN_SECONDS );
+			self::redirect_back( 'sheet_test_failed', 'log' );
+		}
+
+		self::redirect_back( 'sheet_test_ok', 'log' );
+	}
+
 	public static function handle_remove_site() {
 		if ( ! current_user_can( 'manage_options' ) ) {
 			wp_die( '権限がありません。' );
@@ -286,6 +353,11 @@ class CF7SB_Admin {
 			'server_enabled'  => array( 'success', 'このサイトを中央サーバーにしました。他のサイトは、下の「セットアップコード」を貼り付けるだけで接続できます。' ),
 			'server_disabled' => array( 'success', '中央サーバー機能を停止しました（保存済みのリストデータは残っています）。' ),
 			'logs_cleared'    => array( 'success', 'ブロックログを消去しました。' ),
+			'sheet_saved'     => array( 'success', 'スプレッドシート連携を保存しました。「テスト送信」で1行追記されるか確認してください。' ),
+			'sheet_removed'   => array( 'success', 'スプレッドシート連携を解除しました（シートに記録済みの行はそのまま残ります）。' ),
+			'sheet_test_ok'   => array( 'success', 'テスト送信に成功しました。スプレッドシートに1行追記されているか確認してください。' ),
+			'sheet_test_failed' => array( 'error', 'テスト送信に失敗しました。' . ( $error ? '（' . $error . '）' : '' ) ),
+			'sheet_invalid'   => array( 'error', 'スプレッドシート連携を保存できませんでした。' . ( $error ? '（' . $error . '）' : '' ) ),
 			'site_removed'    => array( 'success', 'サイトの記録を削除しました（そのサイトが次にリストを取得すると再び表示されます）。' ),
 			'site_remove_failed' => array( 'error', 'サイトの記録を削除できませんでした。' . ( $error ? '（' . $error . '）' : '' ) ),
 			'logs_clear_failed' => array( 'error', 'ブロックログを消去できませんでした。' . ( $error ? '（' . $error . '）' : '' ) ),
@@ -975,10 +1047,38 @@ class CF7SB_Admin {
 
 			<?php
 			if ( 'log' === $tab ) :
-				$log_data = CF7SB_Blocklist::fetch_logs( 100 );
+				$log_per   = 100;
+				$log_page  = isset( $_GET['log_page'] ) ? max( 1, (int) $_GET['log_page'] ) : 1;
+				$log_data  = CF7SB_Blocklist::fetch_logs( $log_per, ( $log_page - 1 ) * $log_per );
+				$log_total = (int) $log_data['total'];
+				$log_pages = max( 1, (int) ceil( $log_total / $log_per ) );
+				$log_from  = $log_total ? min( $log_total, ( $log_page - 1 ) * $log_per + 1 ) : 0;
+				$log_to    = min( $log_total, ( $log_page - 1 ) * $log_per + count( $log_data['logs'] ) );
+				$log_base  = add_query_arg( 'tab', 'log', $base_url );
+
+				// ページ送りのナビ（表の上下に同じものを出す）
+				ob_start();
+				if ( $log_pages > 1 ) :
+				?>
+					<div style="display:flex; align-items:center; gap:10px; margin:0.6em 0;">
+						<a class="button <?php echo $log_page <= 1 ? 'disabled' : ''; ?>"
+							href="<?php echo esc_url( add_query_arg( 'log_page', max( 1, $log_page - 1 ), $log_base ) ); ?>"
+							<?php echo $log_page <= 1 ? 'aria-disabled="true" onclick="return false;"' : ''; ?>>&lsaquo; 前の<?php echo (int) $log_per; ?>件</a>
+						<span><?php echo (int) $log_page; ?> / <?php echo (int) $log_pages; ?> ページ（全 <?php echo (int) $log_total; ?> 件）</span>
+						<a class="button <?php echo $log_page >= $log_pages ? 'disabled' : ''; ?>"
+							href="<?php echo esc_url( add_query_arg( 'log_page', min( $log_pages, $log_page + 1 ), $log_base ) ); ?>"
+							<?php echo $log_page >= $log_pages ? 'aria-disabled="true" onclick="return false;"' : ''; ?>>次の<?php echo (int) $log_per; ?>件 &rsaquo;</a>
+						<?php if ( $log_pages > 2 ) : ?>
+							<a href="<?php echo esc_url( add_query_arg( 'log_page', 1, $log_base ) ); ?>">最初へ</a>
+							<a href="<?php echo esc_url( add_query_arg( 'log_page', $log_pages, $log_base ) ); ?>">最後へ</a>
+						<?php endif; ?>
+					</div>
+				<?php
+				endif;
+				$log_nav = ob_get_clean();
 			?>
 				<p>
-					中央サーバーに記録された、ブロックした送信の履歴です（プラグインを導入した<strong>全サイト共通</strong>・最新<?php echo (int) CF7SB_Server::MAX_LOGS; ?>件まで保持）。
+					中央サーバーに記録された、ブロックした送信の履歴です（プラグインを導入した<strong>全サイト共通</strong>・件数の上限なく全件保持）。
 				</p>
 
 				<?php if ( ! empty( $log_data['error'] ) ) : ?>
@@ -1000,7 +1100,8 @@ class CF7SB_Admin {
 					</table>
 				<?php endif; ?>
 
-				<h2 style="margin-bottom:0.4em;">履歴（最新<?php echo count( $log_data['logs'] ); ?>件）</h2>
+				<h2 style="margin-bottom:0.4em;">履歴<?php echo $log_total ? '（全 ' . (int) $log_total . ' 件中 ' . (int) $log_from . '〜' . (int) $log_to . ' 件目を表示）' : ''; ?></h2>
+				<?php echo $log_nav; // 中身はこのファイル内で組み立てた管理画面のHTMLのみ ?>
 				<table class="widefat striped">
 					<thead>
 						<tr>
@@ -1043,12 +1144,71 @@ class CF7SB_Admin {
 					</tbody>
 				</table>
 
+				<?php echo $log_nav; // 中身はこのファイル内で組み立てた管理画面のHTMLのみ ?>
+
 				<?php if ( ! empty( $log_data['logs'] ) ) : ?>
 					<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" style="margin-top:1em;">
 						<?php wp_nonce_field( 'cf7sb_clear_logs' ); ?>
 						<input type="hidden" name="action" value="cf7sb_clear_logs">
 						<button type="submit" class="button button-link-delete" onclick="return confirm('ブロックログをすべて消去しますか？（全サイト共通のログです）');">ログをすべて消去する</button>
 					</form>
+				<?php endif; ?>
+
+				<?php if ( $is_server ) : ?>
+					<?php $sheet_url = CF7SB_Server::get_sheet_url(); ?>
+					<hr style="margin:2em 0 1.4em;">
+					<h2 style="margin-bottom:0.4em;">Googleスプレッドシートへの記録</h2>
+					<p class="description" style="max-width:800px; margin-top:0;">
+						ブロックのたびに、あなたのGoogleドライブのスプレッドシートへ1行ずつ自動で追記します（全サイト共通）。
+						上の「ログをすべて消去する」を押してもシート側の記録は残るため、永続的な控えになります。
+					</p>
+					<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" style="margin:0.8em 0 0.4em;">
+						<?php wp_nonce_field( 'cf7sb_save_sheet' ); ?>
+						<input type="hidden" name="action" value="cf7sb_save_sheet">
+						<input type="url" name="cf7sb_sheet_url" class="large-text code" style="max-width:640px;"
+							value="<?php echo esc_attr( $sheet_url ); ?>"
+							placeholder="https://script.google.com/macros/s/…/exec">
+						<button type="submit" class="button button-primary" style="vertical-align:baseline;">保存</button>
+					</form>
+					<?php if ( '' !== $sheet_url ) : ?>
+						<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" style="margin:0 0 0.8em;">
+							<?php wp_nonce_field( 'cf7sb_sheet_test' ); ?>
+							<input type="hidden" name="action" value="cf7sb_sheet_test">
+							<button type="submit" class="button">テスト送信（シートに1行追記）</button>
+							<span class="description">現在の状態: <span style="color:#00a32a; font-weight:600;">連携中</span>（URLを空にして保存すると解除）</span>
+						</form>
+					<?php endif; ?>
+
+					<details style="max-width:800px; margin-top:0.6em;" <?php echo '' === $sheet_url ? 'open' : ''; ?>>
+						<summary style="cursor:pointer; color:#2271b1;">初期設定の手順（無料・約5分・Googleアカウントがあれば完了します）</summary>
+						<ol style="margin:0.8em 0;">
+							<li>Googleドライブで新しい<strong>スプレッドシート</strong>を作る（名前は自由。例: ブロックログ）</li>
+							<li>メニューの「<strong>拡張機能 → Apps Script</strong>」を開く</li>
+							<li>最初から入っているコードを消し、下のコードを貼り付けて保存（Ctrl+S）</li>
+							<li>右上の「<strong>デプロイ → 新しいデプロイ</strong>」→ 歯車アイコンから「<strong>ウェブアプリ</strong>」を選ぶ</li>
+							<li>「次のユーザーとして実行: <strong>自分</strong>」「アクセスできるユーザー: <strong>全員</strong>」にして「デプロイ」<br>
+								<span class="description">（初回は「アクセスを承認」→ 自分のGoogleアカウントを選択 → 「詳細」→「（プロジェクト名）に移動」で許可します）</span></li>
+							<li>表示された「<strong>ウェブアプリのURL</strong>」（https://script.google.com/macros/s/…/exec）をコピーし、上の欄に貼り付けて保存</li>
+							<li>「テスト送信」を押して、シートに1行追記されれば完了</li>
+						</ol>
+						<textarea readonly id="cf7sb_gas_code" class="large-text code" rows="12" onclick="this.select();"><?php echo esc_textarea(
+"function doPost(e) {
+  var d = JSON.parse(e.postData.contents);
+  var s = function (v) { v = String(v == null ? '' : v); return /^[=+@]/.test(v) ? \"'\" + v : v; };
+  var sheet = SpreadsheetApp.getActiveSpreadsheet().getSheets()[0];
+  if (sheet.getLastRow() === 0) {
+    sheet.appendRow(['日時', 'サイト名', 'ブロック理由', '該当値', 'メールアドレス', '内容', '項目', 'フォーム', 'IP', 'リスト']);
+  }
+  sheet.appendRow([s(d.time), s(d.site), s(d.rule), s(d.matched), s(d.email), s(d.excerpt), s(d.field), s(d.form), s(d.ip), s(d.list)]);
+  return ContentService.createTextOutput('ok');
+}"
+						); ?></textarea>
+						<button type="button" class="button" id="cf7sb_gas_copy" style="margin-top:4px;">コードをコピー</button>
+						<p class="description" style="margin-top:0.8em;">
+							このURLを知っている人はシートに行を追記できます（読み取りはできません）。URLは他人に教えないでください。<br>
+							コードを修正した場合は「デプロイ → デプロイを管理 → 鉛筆アイコン → 新バージョン」で反映されます。
+						</p>
+					</details>
 				<?php endif; ?>
 			<?php endif; ?>
 
@@ -1176,6 +1336,11 @@ class CF7SB_Admin {
 			var codeCopy = document.getElementById( 'cf7sb_code_copy' );
 			if ( codeOut && codeCopy ) {
 				codeCopy.addEventListener( 'click', function () { copyValue( codeOut, codeCopy ); } );
+			}
+			var gasCode = document.getElementById( 'cf7sb_gas_code' );
+			var gasCopy = document.getElementById( 'cf7sb_gas_copy' );
+			if ( gasCode && gasCopy ) {
+				gasCopy.addEventListener( 'click', function () { copyValue( gasCode, gasCopy ); } );
 			}
 
 			// ブロックログ: 抜粋と全文をボタンで切り替える

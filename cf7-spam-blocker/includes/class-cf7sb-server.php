@@ -241,9 +241,90 @@ class CF7SB_Server {
 		return true;
 	}
 
-	/** ブロックログの保存先と保持件数（リストごと） */
-	const OPTION_LOGS = 'cf7sb_server_logs';
-	const MAX_LOGS    = 500;
+	/** ブロックログの保存先（v2.21.0から専用テーブルで全件保持。OPTION_LOGS は旧方式からの移行用） */
+	const OPTION_LOGS     = 'cf7sb_server_logs';
+	const OPTION_LOGS_DB  = 'cf7sb_logs_db_version';
+	const LOGS_DB_VERSION = '1';
+	/** Googleスプレッドシート連携（Apps Script のウェブアプリURL） */
+	const OPTION_SHEET = 'cf7sb_server_sheet_url';
+
+	public static function logs_table() {
+		global $wpdb;
+		return $wpdb->prefix . 'cf7sb_logs';
+	}
+
+	/**
+	 * ログ専用テーブルを用意し、旧オプション保存のログを移行する。
+	 * プラグイン更新では有効化フックが走らないため、ログを扱う直前に毎回確認する
+	 * （移行済みならオプション1回の読み取りだけで戻る）。
+	 *
+	 * @return bool テーブルが使えるか
+	 */
+	public static function ensure_logs_table() {
+		if ( self::LOGS_DB_VERSION === get_option( self::OPTION_LOGS_DB ) ) {
+			return true;
+		}
+
+		global $wpdb;
+		$table   = self::logs_table();
+		$charset = $wpdb->get_charset_collate();
+		require_once ABSPATH . 'wp-admin/includes/upgrade.php';
+		dbDelta( "CREATE TABLE {$table} (
+			id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+			list_name varchar(50) NOT NULL DEFAULT 'default',
+			log_time int(10) unsigned NOT NULL DEFAULT 0,
+			site_name varchar(100) NOT NULL DEFAULT '',
+			form_name varchar(100) NOT NULL DEFAULT '',
+			rule_key varchar(32) NOT NULL DEFAULT '',
+			matched_value varchar(200) NOT NULL DEFAULT '',
+			field_name varchar(100) NOT NULL DEFAULT '',
+			email varchar(200) NOT NULL DEFAULT '',
+			excerpt text NOT NULL,
+			ip varchar(45) NOT NULL DEFAULT '',
+			PRIMARY KEY  (id),
+			KEY list_time (list_name,log_time)
+		) {$charset};" );
+
+		if ( $table !== $wpdb->get_var( $wpdb->prepare( 'SHOW TABLES LIKE %s', $table ) ) ) {
+			return false; // 作成できない環境では旧方式のまま動かし、次回また試す
+		}
+
+		// 旧オプション保存のログを移行（古い順に入れて、IDの並び＝時系列にする）
+		$old = get_option( self::OPTION_LOGS, array() );
+		if ( is_array( $old ) ) {
+			foreach ( $old as $old_name => $entries ) {
+				if ( ! is_array( $entries ) ) {
+					continue;
+				}
+				foreach ( array_reverse( $entries ) as $entry ) {
+					self::insert_log_row( self::sanitize_list_name( $old_name ), self::sanitize_log_entry( (array) $entry ) );
+				}
+			}
+		}
+		delete_option( self::OPTION_LOGS );
+		update_option( self::OPTION_LOGS_DB, self::LOGS_DB_VERSION, false );
+		return true;
+	}
+
+	private static function insert_log_row( $name, $entry ) {
+		global $wpdb;
+		$wpdb->insert(
+			self::logs_table(),
+			array(
+				'list_name'     => $name,
+				'log_time'      => $entry['time'],
+				'site_name'     => $entry['site'],
+				'form_name'     => $entry['form'],
+				'rule_key'      => $entry['rule'],
+				'matched_value' => $entry['matched'],
+				'field_name'    => $entry['field'],
+				'email'         => $entry['email'],
+				'excerpt'       => $entry['excerpt'],
+				'ip'            => $entry['ip'],
+			),
+			array( '%s', '%d', '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%s' )
+		);
+	}
 
 	/**
 	 * ログ1件を正規化する（保存する情報を限定し、長さも制限する）。
@@ -266,52 +347,147 @@ class CF7SB_Server {
 	}
 
 	/**
-	 * ブロックログを1件追加する（新しいものが先頭）。
+	 * ブロックログを1件追加する（件数の上限なし）。
+	 * スプレッドシート連携が設定されていれば、あわせて1行送る。
 	 */
 	public static function add_log( $name, $entry ) {
-		$name = self::sanitize_list_name( $name );
-		$logs = get_option( self::OPTION_LOGS, array() );
-		$list = ( isset( $logs[ $name ] ) && is_array( $logs[ $name ] ) ) ? $logs[ $name ] : array();
+		$name  = self::sanitize_list_name( $name );
+		$clean = self::sanitize_log_entry( $entry );
 
-		array_unshift( $list, self::sanitize_log_entry( $entry ) );
-		if ( count( $list ) > self::MAX_LOGS ) {
-			$list = array_slice( $list, 0, self::MAX_LOGS );
+		if ( self::ensure_logs_table() ) {
+			self::insert_log_row( $name, $clean );
+		} else {
+			// テーブルを作れない環境のみ、従来のオプション保存（500件まで）で動かす
+			$logs = get_option( self::OPTION_LOGS, array() );
+			$list = ( isset( $logs[ $name ] ) && is_array( $logs[ $name ] ) ) ? $logs[ $name ] : array();
+			array_unshift( $list, $clean );
+			$logs[ $name ] = array_slice( $list, 0, 500 );
+			update_option( self::OPTION_LOGS, $logs, false );
 		}
 
-		$logs[ $name ] = $list;
-		update_option( self::OPTION_LOGS, $logs, false );
+		self::push_to_sheet( $name, $clean );
 		return true;
 	}
 
 	/**
 	 * @return array{logs: array, total: int, counts: array}
 	 */
-	public static function get_logs( $name, $limit = 100 ) {
-		$name = self::sanitize_list_name( $name );
-		$logs = get_option( self::OPTION_LOGS, array() );
-		$list = ( isset( $logs[ $name ] ) && is_array( $logs[ $name ] ) ) ? $logs[ $name ] : array();
+	public static function get_logs( $name, $limit = 100, $offset = 0 ) {
+		$name   = self::sanitize_list_name( $name );
+		$limit  = max( 1, min( 200, (int) $limit ) );
+		$offset = max( 0, (int) $offset );
 
-		// 理由別の内訳（保存されている全件が対象）
-		$counts = array();
-		foreach ( $list as $row ) {
-			$rule            = isset( $row['rule'] ) ? $row['rule'] : '';
-			$counts[ $rule ] = isset( $counts[ $rule ] ) ? $counts[ $rule ] + 1 : 1;
+		if ( ! self::ensure_logs_table() ) {
+			// テーブルを作れない環境では旧オプション保存から返す
+			$logs = get_option( self::OPTION_LOGS, array() );
+			$list = ( isset( $logs[ $name ] ) && is_array( $logs[ $name ] ) ) ? $logs[ $name ] : array();
+			$counts = array();
+			foreach ( $list as $row ) {
+				$rule            = isset( $row['rule'] ) ? $row['rule'] : '';
+				$counts[ $rule ] = isset( $counts[ $rule ] ) ? $counts[ $rule ] + 1 : 1;
+			}
+			arsort( $counts );
+			return array(
+				'logs'   => array_slice( $list, $offset, $limit ),
+				'total'  => count( $list ),
+				'counts' => $counts,
+			);
 		}
-		arsort( $counts );
+
+		global $wpdb;
+		$table = self::logs_table();
+
+		$total  = (int) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM {$table} WHERE list_name = %s", $name ) );
+		$counts = array();
+		$count_rows = $wpdb->get_results(
+			$wpdb->prepare( "SELECT rule_key, COUNT(*) AS cnt FROM {$table} WHERE list_name = %s GROUP BY rule_key ORDER BY cnt DESC", $name ),
+			ARRAY_A
+		);
+		foreach ( (array) $count_rows as $count_row ) {
+			$counts[ (string) $count_row['rule_key'] ] = (int) $count_row['cnt'];
+		}
+
+		$rows = $wpdb->get_results(
+			$wpdb->prepare( "SELECT * FROM {$table} WHERE list_name = %s ORDER BY id DESC LIMIT %d OFFSET %d", $name, $limit, $offset ),
+			ARRAY_A
+		);
+		$logs = array();
+		foreach ( (array) $rows as $row ) {
+			$logs[] = array(
+				'time'    => (int) $row['log_time'],
+				'site'    => (string) $row['site_name'],
+				'form'    => (string) $row['form_name'],
+				'rule'    => (string) $row['rule_key'],
+				'matched' => (string) $row['matched_value'],
+				'field'   => (string) $row['field_name'],
+				'email'   => (string) $row['email'],
+				'excerpt' => (string) $row['excerpt'],
+				'ip'      => (string) $row['ip'],
+			);
+		}
 
 		return array(
-			'logs'   => array_slice( $list, 0, max( 1, (int) $limit ) ),
-			'total'  => count( $list ),
+			'logs'   => $logs,
+			'total'  => $total,
 			'counts' => $counts,
 		);
 	}
 
 	public static function clear_logs( $name ) {
 		$name = self::sanitize_list_name( $name );
+
+		if ( self::ensure_logs_table() ) {
+			global $wpdb;
+			$wpdb->delete( self::logs_table(), array( 'list_name' => $name ), array( '%s' ) );
+		}
+
+		// 旧方式の残りも消しておく（移行前に消去された場合に備える）
 		$logs = get_option( self::OPTION_LOGS, array() );
-		unset( $logs[ $name ] );
-		update_option( self::OPTION_LOGS, $logs, false );
+		if ( is_array( $logs ) && isset( $logs[ $name ] ) ) {
+			unset( $logs[ $name ] );
+			update_option( self::OPTION_LOGS, $logs, false );
+		}
 		return true;
+	}
+
+	public static function get_sheet_url() {
+		return (string) get_option( self::OPTION_SHEET, '' );
+	}
+
+	public static function save_sheet_url( $url ) {
+		update_option( self::OPTION_SHEET, (string) $url, false );
+	}
+
+	/**
+	 * Googleスプレッドシート（Apps Script のウェブアプリ）へログを1行送る。
+	 * 通常は応答を待たない（フォームの送信を遅らせない）。失敗してもログ本体には影響しない。
+	 *
+	 * @return array|WP_Error|null 未設定なら null
+	 */
+	public static function push_to_sheet( $name, $entry, $blocking = false ) {
+		$url = self::get_sheet_url();
+		if ( '' === $url ) {
+			return null;
+		}
+
+		return wp_remote_post( $url, array(
+			'timeout'     => $blocking ? 15 : 8,
+			'blocking'    => $blocking,
+			'redirection' => 5,
+			'headers'     => array( 'Content-Type' => 'application/json; charset=utf-8' ),
+			'body'        => wp_json_encode( array(
+				'time'    => wp_date( 'Y-m-d H:i:s', $entry['time'] ),
+				'site'    => $entry['site'],
+				'rule'    => CF7SB_Blocklist::rule_label( $entry['rule'] ),
+				'matched' => $entry['matched'],
+				'email'   => $entry['email'],
+				'excerpt' => $entry['excerpt'],
+				'field'   => $entry['field'],
+				'form'    => $entry['form'],
+				'ip'      => $entry['ip'],
+				'list'    => $name,
+			) ),
+		) );
 	}
 
 	public static function register_routes() {
@@ -413,7 +589,8 @@ class CF7SB_Server {
 			return $allowed;
 		}
 		$limit    = (int) $request->get_param( 'limit' );
-		$response = rest_ensure_response( self::get_logs( $request->get_param( 'list' ), $limit ? $limit : 100 ) );
+		$offset   = (int) $request->get_param( 'offset' );
+		$response = rest_ensure_response( self::get_logs( $request->get_param( 'list' ), $limit ? $limit : 100, $offset ) );
 		$response->header( 'Cache-Control', 'no-store' );
 		return $response;
 	}
