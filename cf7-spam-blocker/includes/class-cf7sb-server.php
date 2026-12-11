@@ -247,6 +247,7 @@ class CF7SB_Server {
 	const LOGS_DB_VERSION = '1';
 	/** Googleスプレッドシート連携（Apps Script のウェブアプリURL） */
 	const OPTION_SHEET = 'cf7sb_server_sheet_url';
+	const OPTION_SHEET_LINK = 'cf7sb_server_sheet_link';
 
 	public static function logs_table() {
 		global $wpdb;
@@ -458,22 +459,33 @@ class CF7SB_Server {
 		update_option( self::OPTION_SHEET, (string) $url, false );
 	}
 
+	/** 連携先スプレッドシートのURL（Apps Script が応答で返したもの。「スプレッドシートを開く」に使う） */
+	public static function get_sheet_link() {
+		return (string) get_option( self::OPTION_SHEET_LINK, '' );
+	}
+
+	public static function save_sheet_link( $link ) {
+		update_option( self::OPTION_SHEET_LINK, (string) $link, false );
+	}
+
 	/**
 	 * Googleスプレッドシート（Apps Script のウェブアプリ）へログを1行送る。
 	 * 通常は応答を待たない（フォームの送信を遅らせない）。失敗してもログ本体には影響しない。
+	 * $blocking のときは応答の中身まで読む。Apps Script は結果を 302 で別URLへ転送するが、
+	 * WordPress は 302 を POST のまま追う（GET に変えるのは 303 だけ）ため、転送先は自分で GET する。
 	 *
 	 * @return array|WP_Error|null 未設定なら null
 	 */
-	public static function push_to_sheet( $name, $entry, $blocking = false ) {
-		$url = self::get_sheet_url();
+	public static function push_to_sheet( $name, $entry, $blocking = false, $url = null ) {
+		$url = ( null === $url ) ? self::get_sheet_url() : (string) $url;
 		if ( '' === $url ) {
 			return null;
 		}
 
-		return wp_remote_post( $url, array(
+		$response = wp_remote_post( $url, array(
 			'timeout'     => $blocking ? 15 : 8,
 			'blocking'    => $blocking,
-			'redirection' => 5,
+			'redirection' => 0,
 			'headers'     => array( 'Content-Type' => 'application/json; charset=utf-8' ),
 			'body'        => wp_json_encode( array(
 				'time'    => wp_date( 'Y-m-d H:i:s', $entry['time'] ),
@@ -488,6 +500,72 @@ class CF7SB_Server {
 				'list'    => $name,
 			) ),
 		) );
+		if ( ! $blocking || is_wp_error( $response ) ) {
+			return $response;
+		}
+
+		$code = (int) wp_remote_retrieve_response_code( $response );
+		if ( $code >= 300 && $code < 400 ) {
+			$location = (string) wp_remote_retrieve_header( $response, 'location' );
+			if ( false !== strpos( $location, '//accounts.google.com/' ) ) {
+				return new WP_Error( 'cf7sb_sheet_login', 'Googleのログイン画面に転送されました。デプロイの「アクセスできるユーザー」を「全員」にしてください。' );
+			}
+			if ( 0 === strpos( $location, 'https://script.googleusercontent.com/' ) ) {
+				$response = wp_remote_get( $location, array( 'timeout' => 15 ) );
+			}
+		}
+		return $response;
+	}
+
+	/**
+	 * テスト行を1行送り、連携できているかを確かめる。
+	 *
+	 * @param string|null $url 省略時は保存済みのURL
+	 * @return array{ok: bool, link: string, error: string} link は Apps Script が返したシートのURL
+	 */
+	public static function test_sheet( $url = null ) {
+		$response = self::push_to_sheet( 'default', array(
+			'time'    => time(),
+			'site'    => get_bloginfo( 'name' ),
+			'form'    => '（テスト）',
+			'rule'    => 'test',
+			'matched' => '-',
+			'field'   => '-',
+			'email'   => 'test@example.com',
+			'excerpt' => 'CF7 Spam Blocker からのテスト送信です。この行が追記されていれば連携は正常です。',
+			'ip'      => '',
+		), true, $url );
+
+		$result = array( 'ok' => false, 'link' => '', 'error' => '' );
+		if ( null === $response ) {
+			$result['error'] = 'ウェブアプリのURLが未設定です。';
+			return $result;
+		}
+		if ( is_wp_error( $response ) ) {
+			$result['error'] = $response->get_error_message();
+			return $result;
+		}
+
+		$code = (int) wp_remote_retrieve_response_code( $response );
+		$body = trim( (string) wp_remote_retrieve_body( $response ) );
+		$data = json_decode( $body, true );
+		// 'ok' は以前の貼り付けコード（シートに紐づけた方式）の応答
+		if ( 200 === $code && ( 'ok' === $body || ( is_array( $data ) && ! empty( $data['ok'] ) ) ) ) {
+			$result['ok'] = true;
+			if ( is_array( $data ) && ! empty( $data['sheet'] ) && 0 === strpos( (string) $data['sheet'], 'https://docs.google.com/' ) ) {
+				$result['link'] = esc_url_raw( $data['sheet'] );
+			}
+			return $result;
+		}
+
+		if ( 200 !== $code ) {
+			$result['error'] = 'HTTP ' . $code . '（URLが「…/exec」で終わっているか、デプロイ済みかを確認してください）';
+		} else {
+			$text            = trim( preg_replace( '/\s+/u', ' ', wp_strip_all_tags( $body ) ) );
+			$result['error'] = 'Apps Script から想定外の応答がありました' . ( '' !== $text ? '：' . mb_substr( $text, 0, 120 ) : '' )
+				. '（コードを貼り付けて保存したあとにデプロイしたかを確認してください）';
+		}
+		return $result;
 	}
 
 	public static function register_routes() {
